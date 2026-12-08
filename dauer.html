@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaltumTracker – Daueraufnahme</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0b0b0c; color: #eee; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.1rem; margin: 0 0 .4rem; }
+  button, input { font: inherit; padding: .5rem .8rem; border-radius: 8px; border: 1px solid #444; background: #1b1b1e; color: #eee; }
+  button { cursor: pointer; }
+  button.main { background: #fff; color: #000; border-color: #fff; }
+  button.warn { border-color: #a33; }
+  button:disabled { opacity: .4; cursor: default; }
+  .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin: .7rem 0; }
+  .slots { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  @media (max-width: 760px) { .slots { grid-template-columns: 1fr; } }
+  .slot { border: 1px solid #333; border-radius: 10px; padding: .9rem; }
+  .status { color: #aaa; min-height: 2.6em; }
+  .status.ok { color: #8fd18f; }
+  .status.bad { color: #f08a8a; }
+  .log { background: #151517; border-radius: 8px; padding: .6rem; height: 200px; overflow: auto; font: 12px ui-monospace, monospace; white-space: pre-wrap; }
+  ol, table { color: #bbb; line-height: 1.5; }
+  td { padding: 0 .8rem 0 0; }
+  progress { width: 100%; }
+</style>
+</head>
+<body>
+<h1>Daueraufnahme von den Schuhsensoren</h1>
+<p id="hint" style="color:#aaa">Nur in Chrome oder Edge am PC. Sensor per USB anstecken, Arduino IDE (serieller Monitor) vorher schließen. Beide Sensoren können gleichzeitig verbunden sein, jeder an seinem eigenen Kabel.</p>
+
+<div class="row">
+  <label>Bezeichnung <input id="label" value="training" size="18"></label>
+  <button id="btnDumpAll" disabled>Alle verbundenen herunterladen</button>
+</div>
+
+<div class="slots" id="slots"></div>
+
+<ol>
+  <li>Sensor anstecken, beim passenden Schuh „Verbinden“, „Neue Aufnahme“. Das Löschen dauert ein paar Sekunden (LED blinkt schnell blau). Danach blinkt sie alle 2 s kurz grün. Abstecken.</li>
+  <li>Sensor an den Schuh. Still hinstellen, einmal kräftig mit der flachen Hand auf den Sensor schlagen, 1,5 s still stehen bleiben. Die LED blinkt 3x grün, dann zweimal pro Sekunde grün: Aufnahme läuft.</li>
+  <li>Pause: genauso schlagen (3x blau). Weiter: noch einmal. Gelb blinkend = weniger als 30 s Platz. Dauerhaft rot = voll (6:52 min).</li>
+  <li>Für das Video am Anfang und am Ende jeder Runde dreimal mit beiden Füßen fest aufstampfen.</li>
+  <li>Anstecken, „Herunterladen“. Pro Sensor kommt eine CSV, der Sensorname steht im Dateinamen. Der Speicher wird dabei nicht gelöscht. Läuft noch eine Aufnahme, wird sie beim Herunterladen pausiert.</li>
+</ol>
+<table>
+  <tr><td>grün kurz alle 2 s</td><td>bereit, wartet auf den Schlag</td></tr>
+  <tr><td>grün 2x pro Sekunde</td><td>nimmt auf</td></tr>
+  <tr><td>gelb blinkend</td><td>nimmt auf, unter 30 s frei</td></tr>
+  <tr><td>dauerhaft rot</td><td>Speicher voll</td></tr>
+  <tr><td>lila kurz alle 2 s</td><td>Speicher leer, erst „Neue Aufnahme“</td></tr>
+  <tr><td>rot schnell blinkend</td><td>Fehler</td></tr>
+</table>
+
+<script>
+// ------------------------------------------------------------------ Protokoll (ohne Browser testbar)
+// Firmware daueraufnahme v1: Befehle i, c, s, d. Download:
+//   BEGIN,name,fw,rate,session,nseg,perPage | SEG,nr,firstPage,samples,startMs,late,errors (je Abschnitt)
+//   BIN,<bytes> + Rohbytes | (Leerzeile) | SUM,<Bytesumme> | END
+// Datenseiten ab Flash-Seite 16: 4 Byte Kopf (A5, Abschnitt-1, Seitennummer u16) + 21 x (gx gy gz ax ay az, int16 LE)
+
+function makeParser(onLine, onBinDone, onProgress) {
+  const st = { txt: '', bin: null };
+  const dec = new TextDecoder();
+  st.expectBinary = n => {
+    if (n > 0) st.bin = { need: n, got: 0, buf: new Uint8Array(n) };
+    else onBinDone(new Uint8Array(0));
+  };
+  st.feed = chunk => {
+    let i = 0;
+    while (i < chunk.length) {
+      if (st.bin) {
+        const b = st.bin;
+        const take = Math.min(b.need - b.got, chunk.length - i);
+        b.buf.set(chunk.subarray(i, i + take), b.got);
+        b.got += take; i += take;
+        onProgress(b.got, b.need);
+        if (b.got === b.need) { st.bin = null; onBinDone(b.buf); }
+        continue;
+      }
+      const nl = chunk.indexOf(10, i);
+      const end = nl < 0 ? chunk.length : nl;
+      st.txt += dec.decode(chunk.subarray(i, end));
+      i = end;
+      if (nl >= 0) { i++; const line = st.txt.replace(/\r$/, ''); st.txt = ''; onLine(line); }
+    }
+  };
+  st.reset = () => { st.txt = ''; st.bin = null; };
+  return st;
+}
+
+function byteSum(data) {
+  let sum = 0;
+  for (let k = 0; k < data.length; k++) sum = (sum + data[k]) >>> 0;
+  return sum;
+}
+
+function decodeDump(d) {
+  const data = d.data, dv = new DataView(data.buffer, data.byteOffset, data.byteLength), b = d.begin;
+  const firstData = 16;
+  const rows = [];
+  let bad = 0, missing = 0;
+  for (const s of d.segs) {
+    const pages = Math.ceil(s.samples / b.perPage);
+    for (let p = 0; p < pages; p++) {
+      const off = (s.firstPage - firstData + p) * 256;
+      const n = Math.min(b.perPage, s.samples - p * b.perPage);
+      if (off < 0 || off + 256 > data.length) { bad++; missing += s.samples - p * b.perPage; break; }
+      if (data[off] !== 0xA5 || data[off + 1] !== ((s.nr - 1) & 0xFF) || dv.getUint16(off + 2, true) !== p) bad++;
+      for (let j = 0; j < n; j++) {
+        const o = off + 4 + 12 * j, i = p * b.perPage + j;
+        const gx = dv.getInt16(o, true), gy = dv.getInt16(o + 2, true), gz = dv.getInt16(o + 4, true);
+        const ax = dv.getInt16(o + 6, true), ay = dv.getInt16(o + 8, true), az = dv.getInt16(o + 10, true);
+        const t = s.startMs + i * 1000 / b.rate;
+        rows.push(`${s.nr},${i},${t.toFixed(1)},${ax},${ay},${az},${gx},${gy},${gz}`);
+      }
+    }
+  }
+  return { rows, bad, missing };
+}
+
+function buildCsv(d, rows) {
+  const head = [
+    `# Daueraufnahme ${d.begin.name}, Firmware v${d.begin.fw}, ${d.begin.rate} Hz, Sitzung ${d.begin.session}, Pruefsumme ${d.sum} ok`,
+    '# acc_mg_pro_lsb=0.488, gyro_mdps_pro_lsb=70, t_ms = Sensorzeit (millis), aus Startzeit + i/Rate berechnet',
+    '# ABSCHNITT,nr,messungen,start_ms,verspaetete_takte,fehler (-1 = nach Stromausfall geschaetzt)',
+    ...d.segs.map(s => `# ABSCHNITT,${s.nr},${s.samples},${s.startMs},${s.late},${s.errors}`),
+    'abschnitt,i,t_ms,ax,ay,az,gx,gy,gz'
+  ];
+  return head.concat(rows).join('\n') + '\n';
+}
+
+// Wertet die Zeilen eines Downloads aus. done(result) mit result.error oder result.csv
+function makeDumpSession(parser, done) {
+  const d = { segs: [], begin: null, data: null, sum: undefined, bytes: undefined };
+  return {
+    d,
+    line(line) {
+      if (line.startsWith('BEGIN,')) {
+        const p = line.split(',');
+        if (p[1] === 'leer') { d.empty = true; return true; }
+        d.begin = { name: p[1], fw: +p[2], rate: +p[3], session: p[4], nseg: +p[5], perPage: +p[6] };
+        return true;
+      }
+      if (line.startsWith('SEG,')) {
+        const p = line.split(',').map(Number);
+        d.segs.push({ nr: p[1], firstPage: p[2], samples: p[3], startMs: p[4], late: p[5], errors: p[6] });
+        return true;
+      }
+      if (line.startsWith('BIN,')) {
+        d.bytes = +line.split(',')[1];
+        parser.expectBinary(d.bytes);
+        return true;
+      }
+      if (line.startsWith('SUM,')) { d.sum = +line.split(',')[1]; return true; }
+      if (line === 'END') { done(finish(d)); return true; }
+      return line === '';
+    },
+    bin(data) { d.data = data; }
+  };
+}
+
+function finish(d) {
+  if (d.empty) return { error: 'Auf dem Sensor ist keine Aufnahme (Speicher leer oder Fehler, Status prüfen).' };
+  if (!d.begin) return { error: 'Download unvollständig (Anfang fehlt).' };
+  if (d.segs.length !== d.begin.nseg) return { error: `Nur ${d.segs.length} von ${d.begin.nseg} Abschnitten angekommen. Bitte noch einmal herunterladen.` };
+  if (!d.data || d.data.length !== d.bytes) return { error: 'Daten unvollständig. Bitte noch einmal herunterladen.' };
+  if (d.sum === undefined) return { error: 'Prüfsumme fehlt. Bitte noch einmal herunterladen.' };
+  const sum = byteSum(d.data);
+  if (sum !== d.sum) return { error: `Prüfsumme falsch (${sum} statt ${d.sum}). Bitte noch einmal herunterladen.` };
+  const { rows, bad, missing } = decodeDump(d);
+  if (!rows.length) return { error: 'Die Aufnahme ist leer (noch kein Start-Schlag erkannt?).' };
+  return { d, rows, bad, missing, csv: buildCsv(d, rows) };
+}
+
+if (typeof module !== 'undefined') module.exports = { makeParser, makeDumpSession, decodeDump, byteSum, buildCsv, finish };
+
+// ------------------------------------------------------------------ Oberfläche
+if (typeof document !== 'undefined') (function () {
+  const $ = id => document.getElementById(id);
+  const fmt = s => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')} min`;
+  const supported = 'serial' in navigator;
+  if (!supported) $('hint').textContent = 'Dieser Browser kann nicht per USB mit dem Sensor reden. Bitte Chrome oder Edge am PC nehmen.';
+
+  const slots = [];
+
+  function Slot(side) {
+    const el = document.createElement('div');
+    el.className = 'slot';
+    el.innerHTML = `
+      <h2>${side === 'L' ? 'Linker Schuh (VB-Schuh-L)' : 'Rechter Schuh (VB-Schuh-R)'}</h2>
+      <div class="status">Nicht verbunden.</div>
+      <div class="row">
+        <button class="main b-conn">Verbinden</button>
+        <button class="b-close" disabled>Trennen</button>
+        <button class="b-info" disabled>Status</button>
+      </div>
+      <div class="row">
+        <button class="b-dump" disabled>Herunterladen (CSV)</button>
+        <button class="b-toggle" disabled>Start/Pause von Hand</button>
+        <button class="warn b-erase" disabled>Neue Aufnahme (löscht alles)</button>
+      </div>
+      <progress value="0" max="1" hidden></progress>
+      <div class="log"></div>`;
+    $('slots').appendChild(el);
+    const q = c => el.querySelector(c);
+    const S = { side, port: null, writer: null, reader: null, name: null, dump: null, lastRx: 0, timer: null };
+    const statusEl = q('.status'), logEl = q('.log'), prog = q('progress');
+    const live = ['.b-close', '.b-info', '.b-dump', '.b-toggle', '.b-erase'];
+
+    const log = t => { logEl.textContent += t + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+    const status = (t, cls = '') => { statusEl.textContent = t; statusEl.className = 'status ' + cls; };
+    const setConnected = on => {
+      q('.b-conn').disabled = on || !supported;
+      live.forEach(c => q(c).disabled = !on);
+      updateAll();
+    };
+
+    const parser = makeParser(
+      line => onLine(line),
+      data => { if (S.dump) S.dump.bin(data); },
+      (got, need) => { prog.value = got / need; }
+    );
+
+    async function send(c) {
+      if (!S.writer) return;
+      try { await S.writer.write(new TextEncoder().encode(c)); }
+      catch (e) { log('Senden fehlgeschlagen: ' + e.message); }
+    }
+
+    function onLine(line) {
+      S.lastRx = Date.now();
+      if (S.dump && S.dump.line(line)) return;
+      if (line.startsWith('INFO,')) {
+        const p = line.split(',');
+        S.name = p[1];
+        const used = +p[3], max = +p[4];
+        const wrong = !p[1].endsWith('-' + side);
+        status(`${p[1]}: ${p[2]}, ${fmt(used)} von ${fmt(max)} belegt, ${p[5]} Abschnitte.` +
+               (wrong ? ` Achtung: das ist nicht der ${side === 'L' ? 'linke' : 'rechte'} Sensor.` : '') +
+               (p[6] && p[6] !== '156085' ? ` Flash-ID ${p[6]} unerwartet.` : ''),
+               wrong ? 'bad' : 'ok');
+      }
+      if (line) log(line);
+    }
+
+    function startDump() {
+      if (S.dump) return;
+      prog.hidden = false; prog.value = 0;
+      q('.b-dump').disabled = true;
+      S.lastRx = Date.now();
+      S.dump = makeDumpSession(parser, res => endDump(res));
+      log('Herunterladen …');
+      send('d');
+    }
+
+    function endDump(res) {
+      S.dump = null; prog.hidden = true;
+      q('.b-dump').disabled = !S.port;
+      updateAll();
+      if (res.error) { log(res.error); status(res.error, 'bad'); return; }
+      const d = res.d;
+      if (!d.begin.name.endsWith('-' + side)) log(`Hinweis: Daten kommen von ${d.begin.name}, nicht vom ${side === 'L' ? 'linken' : 'rechten'} Sensor. Der Dateiname nennt den echten Sensor.`);
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+      const label = ($('label').value || 'aufnahme').replace(/[^\wäöüÄÖÜß-]+/g, '_');
+      const name = `dauer_${label}_${d.begin.name}_${stamp}.csv`;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([res.csv], { type: 'text/csv' }));
+      a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      const secs = res.rows.length / d.begin.rate;
+      const warn = [];
+      if (res.bad) warn.push(`${res.bad} Seiten mit falschem Kopf`);
+      if (res.missing) warn.push(`${res.missing} Messungen fehlen`);
+      const errSegs = d.segs.filter(s => s.errors !== 0).length;
+      if (errSegs) warn.push(`${errSegs} Abschnitte mit Fehlerzählern, siehe Kopf der CSV`);
+      const msg = `Gespeichert: ${name} (${d.segs.length} Abschnitte, ${res.rows.length} Messungen, ${fmt(secs)}, Prüfsumme ok${warn.length ? ', ' + warn.join(', ') : ''})`;
+      log(msg); status(msg, warn.length ? 'bad' : 'ok');
+    }
+
+    // Hängt der Download (Kabel, Sensor), nach 15 s ohne Daten abbrechen
+    S.timer = setInterval(() => {
+      if (S.dump && Date.now() - S.lastRx > 15000) {
+        parser.reset();
+        endDump({ error: 'Download abgebrochen: seit 15 s keine Daten. Sensor ab- und wieder anstecken, neu verbinden.' });
+      }
+    }, 1000);
+
+    async function readLoop() {
+      try {
+        while (S.port && S.port.readable) {
+          S.reader = S.port.readable.getReader();
+          try {
+            while (true) {
+              const { value, done } = await S.reader.read();
+              if (done) break;
+              S.lastRx = Date.now();
+              parser.feed(value);
+            }
+          } catch (e) {
+            // z. B. Pufferüberlauf: Port bleibt offen, ein laufender Download fällt dann bei Länge/Prüfsumme durch
+            if (!S.closing) log('Lesefehler: ' + e.message);
+          } finally { S.reader.releaseLock(); S.reader = null; }
+          if (S.closing) break;
+        }
+      } catch (e) { if (!S.closing) log('Verbindung getrennt: ' + e.message); }
+      await cleanup();
+    }
+
+    async function cleanup() {
+      if (S.dump) endDump({ error: 'Verbindung während des Downloads getrennt. Bitte noch einmal.' });
+      try { if (S.writer) { S.writer.releaseLock(); } } catch (e) {}
+      try { if (S.port) await S.port.close(); } catch (e) {}
+      S.port = null; S.writer = null; S.name = null; S.closing = false;
+      parser.reset();
+      status('Nicht verbunden.');
+      setConnected(false);
+    }
+
+    q('.b-conn').onclick = async () => {
+      let port;
+      try { port = await navigator.serial.requestPort(); }
+      catch (e) { return; }                               // Auswahl abgebrochen
+      if (slots.some(o => o.S.port === port)) { log('Dieser Anschluss ist schon beim anderen Schuh verbunden.'); return; }
+      try { await port.open({ baudRate: 115200, bufferSize: 65536 }); }
+      catch (e) { log('Verbinden fehlgeschlagen: ' + e.message + ' (Arduino IDE oder anderer Tab noch offen?)'); return; }
+      S.port = port;
+      S.writer = port.writable.getWriter();
+      status('Verbunden, frage Status ab …');
+      setConnected(true);
+      readLoop();
+      setTimeout(() => send('i'), 300);
+    };
+    q('.b-close').onclick = async () => {
+      if (!S.port) return;
+      S.closing = true;
+      try { if (S.reader) await S.reader.cancel(); } catch (e) {}
+    };
+    q('.b-info').onclick = () => send('i');
+    q('.b-toggle').onclick = () => send('s');
+    q('.b-dump').onclick = startDump;
+    q('.b-erase').onclick = () => {
+      const who = S.name || (side === 'L' ? 'linken Sensor' : 'rechten Sensor');
+      if (confirm(`Alle Daten auf ${who} löschen und eine neue Aufnahme vorbereiten?\nVorher herunterladen, falls noch etwas drauf ist.`)) send('c');
+    };
+
+    setConnected(false);
+    return { S, startDump, connected: () => !!S.port, busy: () => !!S.dump };
+  }
+
+  function updateAll() {
+    $('btnDumpAll').disabled = !slots.some(s => s.connected() && !s.busy());
+  }
+
+  slots.push(Slot('L'), Slot('R'));
+  $('btnDumpAll').onclick = () => slots.forEach(s => { if (s.connected()) s.startDump(); });
+})();
+</script>
+</body>
+</html>
